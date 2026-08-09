@@ -2,38 +2,35 @@
 """
 fatwa_api_server.py
 ------------------------------
-نسخة مدمجة من خادمك الحالي (fatwa_api_server.py) + إشعارات الدفع
-(push_notifications_backend.py)، مع فارق واحد مهم: الاشتراكات تُخزَّن
-الآن في Supabase (قاعدة بيانات دائمة) بدل ملف JSON محلي، لأن التخزين
-المحلي على Render يُمسح عند كل إعادة نشر/إعادة تشغيل.
+نسخة مدمجة من خادمك الحالي (fatوى + مرشد + إشعارات الدفع عبر Supabase)
+[إضافة: حساب المستخدم] مع قسم جديد لحساب المستخدم (تسجيل / دخول / خروج
+/ مزامنة المفضلة والملاحظات وآخر سورة/حديث)، يستخدم نفس قاعدة Supabase
+المستخدمة أصلًا للإشعارات، حتى لا تُفقد بيانات المستخدمين عند كل
+إعادة نشر على Render (بخلاف SQLite الذي يُمسح مع كل إعادة تشغيل).
 
-[تعديل] أُضيف تسجيل تفصيلي (logging) لأي خطأ يحدث أثناء إرسال إشعار
-push عبر webpush()، لتشخيص أسباب الفشل الحقيقية بدل تجاهلها بصمت.
+الإضافات المطلوبة على requirements.txt (فوق ما هو موجود عندك):
+    werkzeug   (لتجزئة كلمات المرور بأمان — غالبًا مثبتة تلقائيًا مع Flask، لكن للتأكد)
 
-الإضافات المطلوبة على requirements.txt:
-    supabase
-    pywebpush
+لا حاجة لأي مكتبة جديدة غير ذلك؛ حساب المستخدم يستخدم Supabase وrequests
+وsecrets (من مكتبة Python القياسية) فقط.
 
-متغيرات البيئة المطلوبة على Render (Environment):
-    OPENROUTER_API_KEY   (موجود عندك مسبقًا)
-    SUPABASE_URL          -> من Supabase: Project Settings > API > Project URL
-    SUPABASE_SERVICE_KEY  -> من Supabase: Project Settings > API > service_role secret
-    VAPID_PRIVATE_KEY     -> المفتاح الخاص الذي تولّده مرة واحدة (انظر التعليمات بالأسفل)
-    PUSH_ADMIN_KEY         -> مفتاح سرّي من اختيارك، يُستخدم لحماية /api/push/broadcast
-
-قبل الاستخدام لأول مرة: نفّذ سكربت supabase_push_table.sql داخل
-SQL Editor في لوحة Supabase لإنشاء جدول push_subscriptions.
+قبل الاستخدام لأول مرة: نفّذ سكربت supabase_account_tables.sql (المرفق
+بجانب هذا الملف) داخل SQL Editor في لوحة Supabase لإنشاء الجداول:
+    account_users, account_sessions, account_data
+بالإضافة إلى جدول push_subscriptions الموجود لديك مسبقًا.
 """
 
 import os
 import re
 import json
+import secrets
 
 import requests
 from flask import Flask, request, jsonify
 from flask_cors import CORS
 from pywebpush import webpush, WebPushException
 from supabase import create_client, Client
+from werkzeug.security import generate_password_hash, check_password_hash
 
 # ============================================================
 # إعدادات OpenRouter (كما في خادمك الحالي، بدون أي تغيير)
@@ -54,7 +51,7 @@ else:
     CORS(app)  # وضع التطوير المحلي فقط
 
 # ============================================================
-# إعدادات Supabase (لتخزين اشتراكات الإشعارات)
+# إعدادات Supabase (لتخزين اشتراكات الإشعارات، والآن أيضًا حسابات المستخدمين)
 # ============================================================
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
 SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
@@ -64,6 +61,12 @@ if SUPABASE_URL and SUPABASE_SERVICE_KEY:
     supabase = create_client(SUPABASE_URL, SUPABASE_SERVICE_KEY)
 
 PUSH_TABLE = "push_subscriptions"
+
+# [إضافة: حساب المستخدم] أسماء جداول Supabase الخاصة بالحسابات
+ACCOUNT_USERS_TABLE = "account_users"
+ACCOUNT_SESSIONS_TABLE = "account_sessions"
+ACCOUNT_DATA_TABLE = "account_data"
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 
 VAPID_PRIVATE_KEY = os.environ.get("VAPID_PRIVATE_KEY", "")
 VAPID_CLAIMS = {"sub": "mailto:avtffhg@gmail.com"}
@@ -194,6 +197,219 @@ def api_murshid():
     except Exception:
         app.logger.exception("Unexpected error in /api/murshid")
         return jsonify({"error": "upstream_error"}), 502
+
+
+# ============================================================
+# [إضافة: حساب المستخدم] تسجيل / دخول / خروج / مزامنة البيانات
+# مخزَّنة بالكامل في Supabase (نفس قاعدة بيانات إشعارات الدفع)
+# ============================================================
+
+def _account_user_public(row):
+    return {"id": row["id"], "name": row["name"], "email": row["email"]}
+
+
+def _get_user_from_token(token):
+    """يبحث عن الجلسة في account_sessions ثم يجلب صاحبها من account_users.
+       يعيد صف المستخدم (dict) أو None."""
+    if not supabase or not token:
+        return None
+    try:
+        session_res = (
+            supabase.table(ACCOUNT_SESSIONS_TABLE)
+            .select("user_id")
+            .eq("token", token)
+            .limit(1)
+            .execute()
+        )
+    except Exception:
+        app.logger.exception("فشل الاستعلام عن جلسة الحساب في Supabase")
+        return None
+    session_rows = session_res.data or []
+    if not session_rows:
+        return None
+    user_id = session_rows[0]["user_id"]
+    try:
+        user_res = (
+            supabase.table(ACCOUNT_USERS_TABLE)
+            .select("*")
+            .eq("id", user_id)
+            .limit(1)
+            .execute()
+        )
+    except Exception:
+        app.logger.exception("فشل الاستعلام عن بيانات المستخدم في Supabase")
+        return None
+    user_rows = user_res.data or []
+    return user_rows[0] if user_rows else None
+
+
+def _require_account_auth():
+    """يعيد (user_row, None) عند النجاح، أو (None, (response, status)) عند الفشل."""
+    if not supabase:
+        return None, (jsonify({"error": "supabase_not_configured"}), 500)
+    auth_header = request.headers.get("Authorization", "")
+    if not auth_header.startswith("Bearer "):
+        return None, (jsonify({"error": "unauthorized"}), 401)
+    token = auth_header[7:].strip()
+    user = _get_user_from_token(token)
+    if not user:
+        return None, (jsonify({"error": "unauthorized"}), 401)
+    return user, None
+
+
+@app.route("/api/account/register", methods=["POST"])
+def account_register():
+    if not supabase:
+        return jsonify({"error": "supabase_not_configured"}), 500
+
+    body = request.get_json(silent=True) or {}
+    name = (body.get("name") or "").strip()[:60]
+    email = (body.get("email") or "").strip().lower()[:120]
+    password = body.get("password") or ""
+
+    if not name or len(name) < 2:
+        return jsonify({"error": "invalid_name"}), 400
+    if not EMAIL_RE.match(email):
+        return jsonify({"error": "invalid_email"}), 400
+    if len(password) < 6:
+        return jsonify({"error": "weak_password"}), 400
+
+    try:
+        existing = (
+            supabase.table(ACCOUNT_USERS_TABLE).select("id").eq("email", email).limit(1).execute()
+        )
+        if existing.data:
+            return jsonify({"error": "email_taken"}), 409
+
+        password_hash = generate_password_hash(password)
+        inserted = (
+            supabase.table(ACCOUNT_USERS_TABLE)
+            .insert({"name": name, "email": email, "password_hash": password_hash})
+            .execute()
+        )
+        user_row = inserted.data[0]
+        user_id = user_row["id"]
+
+        supabase.table(ACCOUNT_DATA_TABLE).insert({"user_id": user_id}).execute()
+
+        token = secrets.token_urlsafe(32)
+        supabase.table(ACCOUNT_SESSIONS_TABLE).insert({"token": token, "user_id": user_id}).execute()
+    except Exception:
+        app.logger.exception("فشل إنشاء حساب مستخدم جديد")
+        return jsonify({"error": "storage_error"}), 500
+
+    return jsonify({"token": token, "user": _account_user_public(user_row)})
+
+
+@app.route("/api/account/login", methods=["POST"])
+def account_login():
+    if not supabase:
+        return jsonify({"error": "supabase_not_configured"}), 500
+
+    body = request.get_json(silent=True) or {}
+    email = (body.get("email") or "").strip().lower()[:120]
+    password = body.get("password") or ""
+
+    try:
+        res = supabase.table(ACCOUNT_USERS_TABLE).select("*").eq("email", email).limit(1).execute()
+    except Exception:
+        app.logger.exception("فشل الاستعلام عن المستخدم عند تسجيل الدخول")
+        return jsonify({"error": "storage_error"}), 500
+
+    rows = res.data or []
+    if not rows or not check_password_hash(rows[0]["password_hash"], password):
+        return jsonify({"error": "invalid_credentials"}), 401
+
+    user_row = rows[0]
+    token = secrets.token_urlsafe(32)
+    try:
+        supabase.table(ACCOUNT_SESSIONS_TABLE).insert({"token": token, "user_id": user_row["id"]}).execute()
+    except Exception:
+        app.logger.exception("فشل إنشاء جلسة دخول جديدة")
+        return jsonify({"error": "storage_error"}), 500
+
+    return jsonify({"token": token, "user": _account_user_public(user_row)})
+
+
+@app.route("/api/account/logout", methods=["POST"])
+def account_logout():
+    if not supabase:
+        return jsonify({"ok": True})
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer "):
+        token = auth_header[7:].strip()
+        try:
+            supabase.table(ACCOUNT_SESSIONS_TABLE).delete().eq("token", token).execute()
+        except Exception:
+            app.logger.exception("فشل حذف جلسة الدخول عند تسجيل الخروج")
+    return jsonify({"ok": True})
+
+
+@app.route("/api/account/me", methods=["GET"])
+def account_me():
+    user, err = _require_account_auth()
+    if err:
+        return err
+    return jsonify({"user": _account_user_public(user)})
+
+
+@app.route("/api/account/data", methods=["GET"])
+def account_get_data():
+    user, err = _require_account_auth()
+    if err:
+        return err
+    try:
+        res = (
+            supabase.table(ACCOUNT_DATA_TABLE)
+            .select("*")
+            .eq("user_id", user["id"])
+            .limit(1)
+            .execute()
+        )
+    except Exception:
+        app.logger.exception("فشل جلب بيانات الحساب من Supabase")
+        return jsonify({"error": "storage_error"}), 500
+
+    rows = res.data or []
+    if not rows:
+        return jsonify({"favorites": [], "notes": [], "lastSurah": None, "lastHadith": None})
+
+    row = rows[0]
+    return jsonify({
+        "favorites": row.get("favorites") or [],
+        "notes": row.get("notes") or [],
+        "lastSurah": row.get("last_surah"),
+        "lastHadith": row.get("last_hadith"),
+    })
+
+
+@app.route("/api/account/data", methods=["PUT"])
+def account_put_data():
+    user, err = _require_account_auth()
+    if err:
+        return err
+
+    body = request.get_json(silent=True) or {}
+    favorites = body.get("favorites", [])
+    notes = body.get("notes", [])
+    last_surah = body.get("lastSurah")
+    last_hadith = body.get("lastHadith")
+
+    favorites = favorites[:500] if isinstance(favorites, list) else []
+    notes = notes[:500] if isinstance(notes, list) else []
+
+    try:
+        supabase.table(ACCOUNT_DATA_TABLE).update({
+            "favorites": favorites,
+            "notes": notes,
+            "last_surah": last_surah,
+            "last_hadith": last_hadith,
+        }).eq("user_id", user["id"]).execute()
+    except Exception:
+        app.logger.exception("فشل تحديث بيانات الحساب في Supabase")
+        return jsonify({"error": "storage_error"}), 500
+
+    return jsonify({"ok": True})
 
 
 # ============================================================
@@ -330,7 +546,7 @@ if __name__ == "__main__":
     if not OPENROUTER_API_KEY:
         print("تحذير: لم يتم العثور على متغير البيئة OPENROUTER_API_KEY.")
     if not (SUPABASE_URL and SUPABASE_SERVICE_KEY):
-        print("تحذير: لم يتم إعداد SUPABASE_URL / SUPABASE_SERVICE_KEY — الإشعارات لن تعمل.")
+        print("تحذير: لم يتم إعداد SUPABASE_URL / SUPABASE_SERVICE_KEY — الإشعارات وحسابات المستخدمين لن تعمل.")
     port = int(os.environ.get("PORT", 5000))
     debug_mode = os.environ.get("FLASK_DEBUG", "1" if port == 5000 else "0") == "1"
     app.run(host="0.0.0.0", port=port, debug=debug_mode)
