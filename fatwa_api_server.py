@@ -310,6 +310,11 @@ def push_broadcast():
     }), 200
 
 
+@app.route("/", methods=["GET"])
+def root():
+    return jsonify({"status": "ok"}), 200
+
+
 @app.route("/api/health", methods=["GET"])
 def health():
     return jsonify({
