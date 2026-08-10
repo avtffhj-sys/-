@@ -23,6 +23,7 @@ fatwa_api_server.py
 import os
 import re
 import json
+import time
 import secrets
 
 import requests
@@ -94,6 +95,14 @@ MURSHID_SYSTEM_PROMPT = """أنت "مرشد"، مساعد إسلامي يجيب 
 أجب بنص عادي دون Markdown ودون تنسيق زائد، بحد أقصى فقرة أو فقرتين."""
 
 
+# رموز حالة HTTP التي يُعتبر فيها فشل الاتصال بـ OpenRouter "مؤقتًا" ويستحق
+# إعادة محاولة تلقائية (ازدحام النموذج المجاني / انقطاع عابر بعد استيقاظ
+# الخادم من نوم Render) بدل إرجاع الخطأ للمستخدم من أول وهلة.
+_RETRYABLE_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
+_LLM_MAX_ATTEMPTS = 3
+_LLM_RETRY_DELAY_SECONDS = 1.5
+
+
 def call_llm(system_prompt, user_question, max_tokens=1000):
     if not OPENROUTER_API_KEY:
         raise RuntimeError("missing_api_key")
@@ -116,22 +125,37 @@ def call_llm(system_prompt, user_question, max_tokens=1000):
         ],
     }
 
-    try:
-        resp = requests.post(OPENROUTER_URL, headers=headers, json=payload, timeout=60)
-    except requests.RequestException as e:
-        raise ConnectionError(str(e))
+    last_error = None
+    for attempt in range(1, _LLM_MAX_ATTEMPTS + 1):
+        try:
+            resp = requests.post(OPENROUTER_URL, headers=headers, json=payload, timeout=60)
+        except requests.RequestException as e:
+            last_error = ConnectionError(str(e))
+            app.logger.warning(
+                "OpenRouter connection error (attempt %s/%s): %s", attempt, _LLM_MAX_ATTEMPTS, e
+            )
+        else:
+            if resp.status_code >= 400:
+                app.logger.error(
+                    "OpenRouter API error (attempt %s/%s, status %s): %s",
+                    attempt, _LLM_MAX_ATTEMPTS, resp.status_code, resp.text[:500]
+                )
+                if resp.status_code not in _RETRYABLE_STATUS_CODES:
+                    raise RuntimeError("upstream_error")
+                last_error = RuntimeError("upstream_error")
+            else:
+                data = resp.json()
+                choices = data.get("choices") or []
+                if not choices:
+                    last_error = RuntimeError("upstream_error")
+                else:
+                    content = (choices[0].get("message") or {}).get("content") or ""
+                    return content.strip()
 
-    if resp.status_code >= 400:
-        app.logger.error("OpenRouter API error (%s): %s", resp.status_code, resp.text[:500])
-        raise RuntimeError("upstream_error")
+        if attempt < _LLM_MAX_ATTEMPTS:
+            time.sleep(_LLM_RETRY_DELAY_SECONDS)
 
-    data = resp.json()
-    choices = data.get("choices") or []
-    if not choices:
-        raise RuntimeError("upstream_error")
-
-    content = (choices[0].get("message") or {}).get("content") or ""
-    return content.strip()
+    raise last_error
 
 
 def extract_json(raw_text):
