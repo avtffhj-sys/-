@@ -508,7 +508,16 @@ def push_broadcast():
                 subscription_info=sub,
                 data=json.dumps({"title": title, "body": body, "url": url}, ensure_ascii=False),
                 vapid_private_key=VAPID_PRIVATE_KEY,
-                vapid_claims=VAPID_CLAIMS.copy()
+                vapid_claims=VAPID_CLAIMS.copy(),
+                # [تعديل: إصلاح عدم استقرار وصول الإشعارات]
+                # ttl افتراضيًا = 0 عند pywebpush، ومعناه "سلّم الآن أو لا تسلّم أبدًا" —
+                # فلو الجهاز نائم/غير متصل لحظة الإرسال يُرمى الإشعار فورًا بلا إعادة محاولة.
+                # برفعه، تحتفظ خدمة الدفع (FCM/APNs) بالإشعار وتحاول تسليمه للجهاز
+                # عند عودته للاتصال، بدل فقدانه بشكل عشوائي حسب حالة كل جهاز وقتها.
+                ttl=86400,  # احتفظ بالإشعار حتى 24 ساعة قبل التخلي عنه
+                # timeout يمنع تعليق الحلقة بالكامل لو استجابة خدمة دفع جهاز معيّن تأخرت،
+                # وهو ما قد يقطع الطلب في Render قبل الوصول لباقي الأجهزة في القائمة.
+                timeout=10,
             )
             sent += 1
         except WebPushException as ex:
