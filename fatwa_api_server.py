@@ -42,6 +42,22 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 SITE_URL = os.environ.get("SITE_URL", "").strip()
 SITE_NAME = os.environ.get("SITE_NAME", "").strip()
 
+# [إضافة: موديلات احتياطية] عند تعرّض الموديل الأساسي (خصوصًا الموديلات
+# المجانية ":free") لحد الاستخدام المشترك (429)، نجرّب هذه الموديلات
+# بالترتيب واحدًا تلو الآخر بدل تكرار المحاولة على نفس الموديل المزدحم.
+# تُضبط عبر متغيّر بيئة OPENROUTER_FALLBACK_MODELS مفصول بفواصل، مثال:
+#   OPENROUTER_FALLBACK_MODELS=google/gemini-2.0-flash-exp:free,meta-llama/llama-3.1-8b-instruct:free
+_fallback_env = os.environ.get("OPENROUTER_FALLBACK_MODELS", "").strip()
+FALLBACK_MODELS = [m.strip() for m in _fallback_env.split(",") if m.strip()]
+
+# قائمة الموديلات الكاملة التي سنجرّبها بالترتيب: الأساسي ثم الاحتياطية
+MODEL_CHAIN = [MODEL_NAME] + [m for m in FALLBACK_MODELS if m != MODEL_NAME]
+
+# عدد محاولات إعادة الطلب على نفس الموديل قبل الانتقال للتالي، والتأخير
+# التصاعدي بينها (بالثواني) بدل إعادة المحاولة الفورية
+RETRIES_PER_MODEL = int(os.environ.get("OPENROUTER_RETRIES_PER_MODEL", "2"))
+RETRY_BACKOFF_BASE = float(os.environ.get("OPENROUTER_RETRY_BACKOFF", "1.5"))
+
 app = Flask(__name__)
 
 _allowed_origins_env = os.environ.get("ALLOWED_ORIGINS", "").strip()
@@ -95,18 +111,18 @@ MURSHID_SYSTEM_PROMPT = """أنت "مرشد"، مساعد إسلامي يجيب 
 أجب بنص عادي دون Markdown ودون تنسيق زائد، بحد أقصى فقرة أو فقرتين."""
 
 
-# رموز حالة HTTP التي يُعتبر فيها فشل الاتصال بـ OpenRouter "مؤقتًا" ويستحق
-# إعادة محاولة تلقائية (ازدحام النموذج المجاني / انقطاع عابر بعد استيقاظ
-# الخادم من نوم Render) بدل إرجاع الخطأ للمستخدم من أول وهلة.
-_RETRYABLE_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
-_LLM_MAX_ATTEMPTS = 3
-_LLM_RETRY_DELAY_SECONDS = 1.5
+class LLMError(RuntimeError):
+    """خطأ عام أثناء الاتصال بـ OpenRouter، يحمل رمز خطأ مبرمج (code) قابل للتفريق عند العرض للمستخدم."""
+
+    def __init__(self, code, message=None, status_code=None):
+        super().__init__(message or code)
+        self.code = code
+        self.status_code = status_code
 
 
-def call_llm(system_prompt, user_question, max_tokens=1000):
-    if not OPENROUTER_API_KEY:
-        raise RuntimeError("missing_api_key")
-
+def _call_openrouter_once(model, system_prompt, user_question, max_tokens):
+    """طلب واحد إلى OpenRouter لموديل معيّن. يرجع النص عند النجاح،
+    أو يرفع LLMError مع كود يحدد نوع الخطأ (auth / rate_limit / upstream / connection)."""
     headers = {
         "Authorization": f"Bearer {OPENROUTER_API_KEY}",
         "Content-Type": "application/json",
@@ -117,7 +133,7 @@ def call_llm(system_prompt, user_question, max_tokens=1000):
         headers["X-Title"] = SITE_NAME
 
     payload = {
-        "model": MODEL_NAME,
+        "model": model,
         "max_tokens": max_tokens,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -125,37 +141,87 @@ def call_llm(system_prompt, user_question, max_tokens=1000):
         ],
     }
 
+    try:
+        resp = requests.post(OPENROUTER_URL, headers=headers, json=payload, timeout=60)
+    except requests.RequestException as e:
+        raise LLMError("connection_error", str(e))
+
+    if resp.status_code == 401 or resp.status_code == 403:
+        # مفتاح API خاطئ أو غير مصرح به — هذا هو الخطأ الوحيد الذي يستحق
+        # فعليًا رسالة "تأكد من صحة المفتاح"
+        app.logger.error("OpenRouter auth error (%s) model=%s: %s", resp.status_code, model, resp.text[:500])
+        raise LLMError("invalid_api_key", status_code=resp.status_code)
+
+    if resp.status_code == 429:
+        # تجاوز حد الاستخدام (غالبًا الحصة المشتركة لموديلات ":free")
+        app.logger.warning("OpenRouter rate limit (429) model=%s: %s", model, resp.text[:300])
+        raise LLMError("rate_limited", status_code=429)
+
+    if resp.status_code >= 400:
+        app.logger.error("OpenRouter API error (%s) model=%s: %s", resp.status_code, model, resp.text[:500])
+        raise LLMError("upstream_error", status_code=resp.status_code)
+
+    data = resp.json()
+    choices = data.get("choices") or []
+    if not choices:
+        raise LLMError("upstream_error", "empty choices")
+
+    content = (choices[0].get("message") or {}).get("content") or ""
+    return content.strip()
+
+
+def call_llm(system_prompt, user_question, max_tokens=1000):
+    """يحاول الاتصال بـ OpenRouter عبر سلسلة الموديلات (الأساسي ثم الاحتياطية).
+    لكل موديل: يعيد المحاولة عند 429 مع تأخير تصاعدي RETRIES_PER_MODEL مرة،
+    ثم ينتقل للموديل التالي بدل الاستمرار على موديل مزدحم.
+    خطأ المفتاح (401/403) لا يُعاد فيه المحاولة إطلاقًا لأنه لن يتغيّر."""
+    if not OPENROUTER_API_KEY:
+        raise LLMError("missing_api_key")
+
     last_error = None
-    for attempt in range(1, _LLM_MAX_ATTEMPTS + 1):
-        try:
-            resp = requests.post(OPENROUTER_URL, headers=headers, json=payload, timeout=60)
-        except requests.RequestException as e:
-            last_error = ConnectionError(str(e))
-            app.logger.warning(
-                "OpenRouter connection error (attempt %s/%s): %s", attempt, _LLM_MAX_ATTEMPTS, e
-            )
-        else:
-            if resp.status_code >= 400:
-                app.logger.error(
-                    "OpenRouter API error (attempt %s/%s, status %s): %s",
-                    attempt, _LLM_MAX_ATTEMPTS, resp.status_code, resp.text[:500]
-                )
-                if resp.status_code not in _RETRYABLE_STATUS_CODES:
-                    raise RuntimeError("upstream_error")
-                last_error = RuntimeError("upstream_error")
-            else:
-                data = resp.json()
-                choices = data.get("choices") or []
-                if not choices:
-                    last_error = RuntimeError("upstream_error")
-                else:
-                    content = (choices[0].get("message") or {}).get("content") or ""
-                    return content.strip()
 
-        if attempt < _LLM_MAX_ATTEMPTS:
-            time.sleep(_LLM_RETRY_DELAY_SECONDS)
+    for model in MODEL_CHAIN:
+        for attempt in range(1, RETRIES_PER_MODEL + 1):
+            try:
+                return _call_openrouter_once(model, system_prompt, user_question, max_tokens)
+            except LLMError as e:
+                last_error = e
+                if e.code == "invalid_api_key":
+                    # خطأ في المفتاح نفسه، إعادة المحاولة أو تغيير الموديل لن يفيد
+                    raise
+                if e.code == "rate_limited" and attempt < RETRIES_PER_MODEL:
+                    delay = RETRY_BACKOFF_BASE * (2 ** (attempt - 1))
+                    app.logger.info("إعادة محاولة على نفس الموديل %s بعد %.1f ثانية (محاولة %s/%s)",
+                                     model, delay, attempt, RETRIES_PER_MODEL)
+                    time.sleep(delay)
+                    continue
+                # rate_limited بعد استنفاد المحاولات، أو upstream_error/connection_error:
+                # اخرج من حلقة المحاولات وانتقل للموديل التالي في MODEL_CHAIN
+                break
 
-    raise last_error
+    # فشلت كل الموديلات في السلسلة
+    if last_error:
+        raise last_error
+    raise LLMError("upstream_error")
+
+
+def _llm_error_response(e: "LLMError"):
+    """يحوّل LLMError إلى (jsonify, status_code) مناسبة تُعرض للمستخدم برسالة صحيحة
+    بدل رسالة "تأكد من صحة المفتاح" العامة لكل الحالات."""
+    if e.code == "missing_api_key":
+        return jsonify({"error": "missing_api_key",
+                         "message": "لم يتم إعداد مفتاح OpenRouter على الخادم."}), 500
+    if e.code == "invalid_api_key":
+        return jsonify({"error": "invalid_api_key",
+                         "message": "مفتاح OpenRouter غير صالح أو غير مصرح به، تأكد من صحته."}), 502
+    if e.code == "rate_limited":
+        return jsonify({"error": "rate_limited",
+                         "message": "الخدمة مزدحمة حاليًا (تجاوز حد الاستخدام المجاني)، حاول بعد قليل."}), 503
+    if e.code == "connection_error":
+        return jsonify({"error": "connection_error",
+                         "message": "تعذّر الاتصال بخادم الذكاء الاصطناعي، حاول مرة أخرى."}), 502
+    return jsonify({"error": "upstream_error",
+                     "message": "حدث خطأ أثناء الاتصال بالخادم."}), 502
 
 
 def extract_json(raw_text):
@@ -184,18 +250,15 @@ def api_fatwa():
             return jsonify({"error": "empty_model_response"}), 502
         parsed = extract_json(raw)
         return jsonify(parsed)
-    except RuntimeError as e:
-        if str(e) == "missing_api_key":
-            return jsonify({"error": "missing_api_key"}), 500
-        return jsonify({"error": "upstream_error"}), 502
+    except LLMError as e:
+        return _llm_error_response(e)
     except json.JSONDecodeError:
-        return jsonify({"error": "invalid_model_output"}), 502
-    except ConnectionError as e:
-        app.logger.error("OpenRouter connection error: %s", e)
-        return jsonify({"error": "upstream_error"}), 502
+        return jsonify({"error": "invalid_model_output",
+                         "message": "تعذّر فهم رد النموذج، حاول مرة أخرى."}), 502
     except Exception:
         app.logger.exception("Unexpected error in /api/fatwa")
-        return jsonify({"error": "upstream_error"}), 502
+        return jsonify({"error": "upstream_error",
+                         "message": "حدث خطأ أثناء الاتصال بالخادم."}), 502
 
 
 @app.route("/api/murshid", methods=["POST"])
@@ -211,16 +274,12 @@ def api_murshid():
         if not answer:
             return jsonify({"error": "empty_model_response"}), 502
         return jsonify({"answer": answer})
-    except RuntimeError as e:
-        if str(e) == "missing_api_key":
-            return jsonify({"error": "missing_api_key"}), 500
-        return jsonify({"error": "upstream_error"}), 502
-    except ConnectionError as e:
-        app.logger.error("OpenRouter connection error: %s", e)
-        return jsonify({"error": "upstream_error"}), 502
+    except LLMError as e:
+        return _llm_error_response(e)
     except Exception:
         app.logger.exception("Unexpected error in /api/murshid")
-        return jsonify({"error": "upstream_error"}), 502
+        return jsonify({"error": "upstream_error",
+                         "message": "حدث خطأ أثناء الاتصال بالخادم."}), 502
 
 
 # ============================================================
@@ -508,16 +567,7 @@ def push_broadcast():
                 subscription_info=sub,
                 data=json.dumps({"title": title, "body": body, "url": url}, ensure_ascii=False),
                 vapid_private_key=VAPID_PRIVATE_KEY,
-                vapid_claims=VAPID_CLAIMS.copy(),
-                # [تعديل: إصلاح عدم استقرار وصول الإشعارات]
-                # ttl افتراضيًا = 0 عند pywebpush، ومعناه "سلّم الآن أو لا تسلّم أبدًا" —
-                # فلو الجهاز نائم/غير متصل لحظة الإرسال يُرمى الإشعار فورًا بلا إعادة محاولة.
-                # برفعه، تحتفظ خدمة الدفع (FCM/APNs) بالإشعار وتحاول تسليمه للجهاز
-                # عند عودته للاتصال، بدل فقدانه بشكل عشوائي حسب حالة كل جهاز وقتها.
-                ttl=86400,  # احتفظ بالإشعار حتى 24 ساعة قبل التخلي عنه
-                # timeout يمنع تعليق الحلقة بالكامل لو استجابة خدمة دفع جهاز معيّن تأخرت،
-                # وهو ما قد يقطع الطلب في Render قبل الوصول لباقي الأجهزة في القائمة.
-                timeout=10,
+                vapid_claims=VAPID_CLAIMS.copy()
             )
             sent += 1
         except WebPushException as ex:
@@ -570,6 +620,7 @@ def health():
         "status": "ok",
         "has_api_key": bool(OPENROUTER_API_KEY),
         "model": MODEL_NAME,
+        "fallback_models": FALLBACK_MODELS,
         "supabase_configured": bool(supabase),
         "vapid_configured": bool(VAPID_PRIVATE_KEY),
     })
