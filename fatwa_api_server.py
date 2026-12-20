@@ -23,7 +23,13 @@ from werkzeug.security import generate_password_hash, check_password_hash
 # إعدادات OpenRouter (كما في خادمك الحالي، بدون أي تغيير)
 # ============================================================
 OPENROUTER_API_KEY = os.environ.get("OPENROUTER_API_KEY", "").strip()
-MODEL_NAME = os.environ.get("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free")
+MODEL_NAME = os.environ.get("OPENROUTER_MODEL", "meta-llama/llama-3.3-70b-instruct:free").strip()
+_fallback_env = os.environ.get("OPENROUTER_FALLBACK_MODELS", "").strip()
+FALLBACK_MODELS = [m.strip() for m in _fallback_env.split(",") if m.strip()] if _fallback_env else [
+    "nvidia/nemotron-3-ultra-550b-a55b:free",
+    "nvidia/nemotron-3.5-lightning:free",
+    "openrouter/free",
+]
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 SITE_URL = os.environ.get("SITE_URL", "").strip()
 SITE_NAME = os.environ.get("SITE_NAME", "").strip()
@@ -81,6 +87,18 @@ MURSHID_SYSTEM_PROMPT = """أنت "مرشد"، مساعد إسلامي يجيب 
 أجب بنص عادي دون Markdown ودون تنسيق زائد، بحد أقصى فقرة أو فقرتين."""
 
 
+def _model_candidates():
+    """يرجع قائمة النماذج بالترتيب بدون تكرار: النموذج الأساسي ثم البدائل المجانية."""
+    seen = set()
+    result = []
+    for m in [MODEL_NAME] + FALLBACK_MODELS + ["openrouter/free"]:
+        m = (m or "").strip()
+        if m and m not in seen:
+            seen.add(m)
+            result.append(m)
+    return result
+
+
 def call_llm(system_prompt, user_question, max_tokens=1000):
     if not OPENROUTER_API_KEY:
         raise RuntimeError("missing_api_key")
@@ -94,31 +112,46 @@ def call_llm(system_prompt, user_question, max_tokens=1000):
     if SITE_NAME:
         headers["X-Title"] = SITE_NAME
 
-    payload = {
-        "model": MODEL_NAME,
-        "max_tokens": max_tokens,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_question},
-        ],
-    }
+    last_error = None
+    for model in _model_candidates():
+        payload = {
+            "model": model,
+            "max_tokens": max_tokens,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_question},
+            ],
+        }
+        try:
+            resp = requests.post(OPENROUTER_URL, headers=headers, json=payload, timeout=45)
+        except requests.RequestException as e:
+            app.logger.warning("OpenRouter connection error on model %s: %s", model, e)
+            last_error = ConnectionError(str(e))
+            continue
 
-    try:
-        resp = requests.post(OPENROUTER_URL, headers=headers, json=payload, timeout=60)
-    except requests.RequestException as e:
-        raise ConnectionError(str(e))
+        if resp.status_code >= 400:
+            app.logger.error("OpenRouter API error (%s) on model %s: %s", resp.status_code, model, resp.text[:300])
+            # عند نفاد الرصيد (402) أو إيقاف النموذج (404) أو ضغط الطلبات (429) أو خطأ مؤقت (5xx) ننتقل تلقائياً للبديل التالي
+            if resp.status_code in (400, 402, 404, 408, 429) or resp.status_code >= 500:
+                last_error = RuntimeError("upstream_error")
+                continue
+            raise RuntimeError("upstream_error")
 
-    if resp.status_code >= 400:
-        app.logger.error("OpenRouter API error (%s): %s", resp.status_code, resp.text[:500])
-        raise RuntimeError("upstream_error")
+        data = resp.json()
+        choices = data.get("choices") or []
+        if not choices:
+            app.logger.warning("OpenRouter empty choices on model %s", model)
+            last_error = RuntimeError("upstream_error")
+            continue
 
-    data = resp.json()
-    choices = data.get("choices") or []
-    if not choices:
-        raise RuntimeError("upstream_error")
+        content = (choices[0].get("message") or {}).get("content") or ""
+        if content.strip():
+            return content.strip()
+        last_error = RuntimeError("upstream_error")
 
-    content = (choices[0].get("message") or {}).get("content") or ""
-    return content.strip()
+    if last_error:
+        raise last_error
+    raise RuntimeError("upstream_error")
 
 
 def extract_json(raw_text):
@@ -532,6 +565,7 @@ def health():
         "status": "ok",
         "has_api_key": bool(OPENROUTER_API_KEY),
         "model": MODEL_NAME,
+        "fallback_models": FALLBACK_MODELS,
         "supabase_configured": bool(supabase),
         "vapid_configured": bool(VAPID_PRIVATE_KEY),
     })
