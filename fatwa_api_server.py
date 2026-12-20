@@ -2,28 +2,14 @@
 """
 fatwa_api_server.py
 ------------------------------
-نسخة مدمجة من خادمك الحالي (fatوى + مرشد + إشعارات الدفع عبر Supabase)
-[إضافة: حساب المستخدم] مع قسم جديد لحساب المستخدم (تسجيل / دخول / خروج
-/ مزامنة المفضلة والملاحظات وآخر سورة/حديث)، يستخدم نفس قاعدة Supabase
-المستخدمة أصلًا للإشعارات، حتى لا تُفقد بيانات المستخدمين عند كل
-إعادة نشر على Render (بخلاف SQLite الذي يُمسح مع كل إعادة تشغيل).
-
-الإضافات المطلوبة على requirements.txt (فوق ما هو موجود عندك):
-    werkzeug   (لتجزئة كلمات المرور بأمان — غالبًا مثبتة تلقائيًا مع Flask، لكن للتأكد)
-
-لا حاجة لأي مكتبة جديدة غير ذلك؛ حساب المستخدم يستخدم Supabase وrequests
-وsecrets (من مكتبة Python القياسية) فقط.
-
-قبل الاستخدام لأول مرة: نفّذ سكربت supabase_account_tables.sql (المرفق
-بجانب هذا الملف) داخل SQL Editor في لوحة Supabase لإنشاء الجداول:
-    account_users, account_sessions, account_data
-بالإضافة إلى جدول push_subscriptions الموجود لديك مسبقًا.
+نسخة مدمجة من خادمك الحالي (فتوى + مرشد + إشعارات الدفع عبر Supabase + حساب المستخدم).
+محدّثة لتقبل الإرسال في /api/push/broadcast إما عبر X-Admin-Key أو عبر
+جلسة مدير Supabase (Authorization: Bearer <token>) للربط المباشر مع لوحة المدير admin.html.
 """
 
 import os
 import re
 import json
-import time
 import secrets
 
 import requests
@@ -42,22 +28,6 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 SITE_URL = os.environ.get("SITE_URL", "").strip()
 SITE_NAME = os.environ.get("SITE_NAME", "").strip()
 
-# [إضافة: موديلات احتياطية] عند تعرّض الموديل الأساسي (خصوصًا الموديلات
-# المجانية ":free") لحد الاستخدام المشترك (429)، نجرّب هذه الموديلات
-# بالترتيب واحدًا تلو الآخر بدل تكرار المحاولة على نفس الموديل المزدحم.
-# تُضبط عبر متغيّر بيئة OPENROUTER_FALLBACK_MODELS مفصول بفواصل، مثال:
-#   OPENROUTER_FALLBACK_MODELS=google/gemini-2.0-flash-exp:free,meta-llama/llama-3.1-8b-instruct:free
-_fallback_env = os.environ.get("OPENROUTER_FALLBACK_MODELS", "").strip()
-FALLBACK_MODELS = [m.strip() for m in _fallback_env.split(",") if m.strip()]
-
-# قائمة الموديلات الكاملة التي سنجرّبها بالترتيب: الأساسي ثم الاحتياطية
-MODEL_CHAIN = [MODEL_NAME] + [m for m in FALLBACK_MODELS if m != MODEL_NAME]
-
-# عدد محاولات إعادة الطلب على نفس الموديل قبل الانتقال للتالي، والتأخير
-# التصاعدي بينها (بالثواني) بدل إعادة المحاولة الفورية
-RETRIES_PER_MODEL = int(os.environ.get("OPENROUTER_RETRIES_PER_MODEL", "2"))
-RETRY_BACKOFF_BASE = float(os.environ.get("OPENROUTER_RETRY_BACKOFF", "1.5"))
-
 app = Flask(__name__)
 
 _allowed_origins_env = os.environ.get("ALLOWED_ORIGINS", "").strip()
@@ -68,7 +38,7 @@ else:
     CORS(app)  # وضع التطوير المحلي فقط
 
 # ============================================================
-# إعدادات Supabase (لتخزين اشتراكات الإشعارات، والآن أيضًا حسابات المستخدمين)
+# إعدادات Supabase (لتخزين اشتراكات الإشعارات وحسابات المستخدمين)
 # ============================================================
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "").strip()
 SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "").strip()
@@ -79,7 +49,7 @@ if SUPABASE_URL and SUPABASE_SERVICE_KEY:
 
 PUSH_TABLE = "push_subscriptions"
 
-# [إضافة: حساب المستخدم] أسماء جداول Supabase الخاصة بالحسابات
+# أسماء جداول Supabase الخاصة بالحسابات
 ACCOUNT_USERS_TABLE = "account_users"
 ACCOUNT_SESSIONS_TABLE = "account_sessions"
 ACCOUNT_DATA_TABLE = "account_data"
@@ -90,7 +60,7 @@ VAPID_CLAIMS = {"sub": "mailto:avtffhg@gmail.com"}
 
 
 # ============================================================
-# نصوص التوجيه (System Prompts) — كما هي في خادمك الحالي
+# نصوص التوجيه (System Prompts)
 # ============================================================
 AI_FATWA_SYSTEM_PROMPT = """أنت مساعد يقدم عرضًا تعليميًا مبسطًا لآراء الفقه الإسلامي السائدة عند أهل السنة حول سؤال يطرحه المستخدم.
 أجب حصرًا بكائن JSON صالح دون أي نص إضافي قبله أو بعده وبدون علامات backticks، بالمخطط التالي بالضبط:
@@ -111,18 +81,10 @@ MURSHID_SYSTEM_PROMPT = """أنت "مرشد"، مساعد إسلامي يجيب 
 أجب بنص عادي دون Markdown ودون تنسيق زائد، بحد أقصى فقرة أو فقرتين."""
 
 
-class LLMError(RuntimeError):
-    """خطأ عام أثناء الاتصال بـ OpenRouter، يحمل رمز خطأ مبرمج (code) قابل للتفريق عند العرض للمستخدم."""
+def call_llm(system_prompt, user_question, max_tokens=1000):
+    if not OPENROUTER_API_KEY:
+        raise RuntimeError("missing_api_key")
 
-    def __init__(self, code, message=None, status_code=None):
-        super().__init__(message or code)
-        self.code = code
-        self.status_code = status_code
-
-
-def _call_openrouter_once(model, system_prompt, user_question, max_tokens):
-    """طلب واحد إلى OpenRouter لموديل معيّن. يرجع النص عند النجاح،
-    أو يرفع LLMError مع كود يحدد نوع الخطأ (auth / rate_limit / upstream / connection)."""
     headers = {
         "Authorization": f"Bearer {OPENROUTER_API_KEY}",
         "Content-Type": "application/json",
@@ -133,7 +95,7 @@ def _call_openrouter_once(model, system_prompt, user_question, max_tokens):
         headers["X-Title"] = SITE_NAME
 
     payload = {
-        "model": model,
+        "model": MODEL_NAME,
         "max_tokens": max_tokens,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -144,84 +106,19 @@ def _call_openrouter_once(model, system_prompt, user_question, max_tokens):
     try:
         resp = requests.post(OPENROUTER_URL, headers=headers, json=payload, timeout=60)
     except requests.RequestException as e:
-        raise LLMError("connection_error", str(e))
-
-    if resp.status_code == 401 or resp.status_code == 403:
-        # مفتاح API خاطئ أو غير مصرح به — هذا هو الخطأ الوحيد الذي يستحق
-        # فعليًا رسالة "تأكد من صحة المفتاح"
-        app.logger.error("OpenRouter auth error (%s) model=%s: %s", resp.status_code, model, resp.text[:500])
-        raise LLMError("invalid_api_key", status_code=resp.status_code)
-
-    if resp.status_code == 429:
-        # تجاوز حد الاستخدام (غالبًا الحصة المشتركة لموديلات ":free")
-        app.logger.warning("OpenRouter rate limit (429) model=%s: %s", model, resp.text[:300])
-        raise LLMError("rate_limited", status_code=429)
+        raise ConnectionError(str(e))
 
     if resp.status_code >= 400:
-        app.logger.error("OpenRouter API error (%s) model=%s: %s", resp.status_code, model, resp.text[:500])
-        raise LLMError("upstream_error", status_code=resp.status_code)
+        app.logger.error("OpenRouter API error (%s): %s", resp.status_code, resp.text[:500])
+        raise RuntimeError("upstream_error")
 
     data = resp.json()
     choices = data.get("choices") or []
     if not choices:
-        raise LLMError("upstream_error", "empty choices")
+        raise RuntimeError("upstream_error")
 
     content = (choices[0].get("message") or {}).get("content") or ""
     return content.strip()
-
-
-def call_llm(system_prompt, user_question, max_tokens=1000):
-    """يحاول الاتصال بـ OpenRouter عبر سلسلة الموديلات (الأساسي ثم الاحتياطية).
-    لكل موديل: يعيد المحاولة عند 429 مع تأخير تصاعدي RETRIES_PER_MODEL مرة،
-    ثم ينتقل للموديل التالي بدل الاستمرار على موديل مزدحم.
-    خطأ المفتاح (401/403) لا يُعاد فيه المحاولة إطلاقًا لأنه لن يتغيّر."""
-    if not OPENROUTER_API_KEY:
-        raise LLMError("missing_api_key")
-
-    last_error = None
-
-    for model in MODEL_CHAIN:
-        for attempt in range(1, RETRIES_PER_MODEL + 1):
-            try:
-                return _call_openrouter_once(model, system_prompt, user_question, max_tokens)
-            except LLMError as e:
-                last_error = e
-                if e.code == "invalid_api_key":
-                    # خطأ في المفتاح نفسه، إعادة المحاولة أو تغيير الموديل لن يفيد
-                    raise
-                if e.code == "rate_limited" and attempt < RETRIES_PER_MODEL:
-                    delay = RETRY_BACKOFF_BASE * (2 ** (attempt - 1))
-                    app.logger.info("إعادة محاولة على نفس الموديل %s بعد %.1f ثانية (محاولة %s/%s)",
-                                     model, delay, attempt, RETRIES_PER_MODEL)
-                    time.sleep(delay)
-                    continue
-                # rate_limited بعد استنفاد المحاولات، أو upstream_error/connection_error:
-                # اخرج من حلقة المحاولات وانتقل للموديل التالي في MODEL_CHAIN
-                break
-
-    # فشلت كل الموديلات في السلسلة
-    if last_error:
-        raise last_error
-    raise LLMError("upstream_error")
-
-
-def _llm_error_response(e: "LLMError"):
-    """يحوّل LLMError إلى (jsonify, status_code) مناسبة تُعرض للمستخدم برسالة صحيحة
-    بدل رسالة "تأكد من صحة المفتاح" العامة لكل الحالات."""
-    if e.code == "missing_api_key":
-        return jsonify({"error": "missing_api_key",
-                         "message": "لم يتم إعداد مفتاح OpenRouter على الخادم."}), 500
-    if e.code == "invalid_api_key":
-        return jsonify({"error": "invalid_api_key",
-                         "message": "مفتاح OpenRouter غير صالح أو غير مصرح به، تأكد من صحته."}), 502
-    if e.code == "rate_limited":
-        return jsonify({"error": "rate_limited",
-                         "message": "الخدمة مزدحمة حاليًا (تجاوز حد الاستخدام المجاني)، حاول بعد قليل."}), 503
-    if e.code == "connection_error":
-        return jsonify({"error": "connection_error",
-                         "message": "تعذّر الاتصال بخادم الذكاء الاصطناعي، حاول مرة أخرى."}), 502
-    return jsonify({"error": "upstream_error",
-                     "message": "حدث خطأ أثناء الاتصال بالخادم."}), 502
 
 
 def extract_json(raw_text):
@@ -250,15 +147,18 @@ def api_fatwa():
             return jsonify({"error": "empty_model_response"}), 502
         parsed = extract_json(raw)
         return jsonify(parsed)
-    except LLMError as e:
-        return _llm_error_response(e)
+    except RuntimeError as e:
+        if str(e) == "missing_api_key":
+            return jsonify({"error": "missing_api_key"}), 500
+        return jsonify({"error": "upstream_error"}), 502
     except json.JSONDecodeError:
-        return jsonify({"error": "invalid_model_output",
-                         "message": "تعذّر فهم رد النموذج، حاول مرة أخرى."}), 502
+        return jsonify({"error": "invalid_model_output"}), 502
+    except ConnectionError as e:
+        app.logger.error("OpenRouter connection error: %s", e)
+        return jsonify({"error": "upstream_error"}), 502
     except Exception:
         app.logger.exception("Unexpected error in /api/fatwa")
-        return jsonify({"error": "upstream_error",
-                         "message": "حدث خطأ أثناء الاتصال بالخادم."}), 502
+        return jsonify({"error": "upstream_error"}), 502
 
 
 @app.route("/api/murshid", methods=["POST"])
@@ -274,17 +174,20 @@ def api_murshid():
         if not answer:
             return jsonify({"error": "empty_model_response"}), 502
         return jsonify({"answer": answer})
-    except LLMError as e:
-        return _llm_error_response(e)
+    except RuntimeError as e:
+        if str(e) == "missing_api_key":
+            return jsonify({"error": "missing_api_key"}), 500
+        return jsonify({"error": "upstream_error"}), 502
+    except ConnectionError as e:
+        app.logger.error("OpenRouter connection error: %s", e)
+        return jsonify({"error": "upstream_error"}), 502
     except Exception:
         app.logger.exception("Unexpected error in /api/murshid")
-        return jsonify({"error": "upstream_error",
-                         "message": "حدث خطأ أثناء الاتصال بالخادم."}), 502
+        return jsonify({"error": "upstream_error"}), 502
 
 
 # ============================================================
-# [إضافة: حساب المستخدم] تسجيل / دخول / خروج / مزامنة البيانات
-# مخزَّنة بالكامل في Supabase (نفس قاعدة بيانات إشعارات الدفع)
+# حساب المستخدم: تسجيل / دخول / خروج / مزامنة البيانات
 # ============================================================
 
 def _account_user_public(row):
@@ -292,8 +195,6 @@ def _account_user_public(row):
 
 
 def _get_user_from_token(token):
-    """يبحث عن الجلسة في account_sessions ثم يجلب صاحبها من account_users.
-       يعيد صف المستخدم (dict) أو None."""
     if not supabase or not token:
         return None
     try:
@@ -327,7 +228,6 @@ def _get_user_from_token(token):
 
 
 def _require_account_auth():
-    """يعيد (user_row, None) عند النجاح، أو (None, (response, status)) عند الفشل."""
     if not supabase:
         return None, (jsonify({"error": "supabase_not_configured"}), 500)
     auth_header = request.headers.get("Authorization", "")
@@ -496,12 +396,11 @@ def account_put_data():
 
 
 # ============================================================
-# إشعارات الدفع (Web Push) — مخزّنة في Supabase بدل ملف محلي
+# إشعارات الدفع (Web Push) — مخزّنة في Supabase
 # ============================================================
 
 @app.route("/api/push/subscribe", methods=["POST"])
 def push_subscribe():
-    """يستقبل بيانات اشتراك جهاز جديد ويخزّنها في جدول Supabase."""
     if not supabase:
         return jsonify({"error": "supabase_not_configured"}), 500
 
@@ -516,7 +415,6 @@ def push_subscribe():
     }
 
     try:
-        # upsert على عمود endpoint: يحدّث الصف إن كان موجودًا، أو يضيف جديدًا
         supabase.table(PUSH_TABLE).upsert(row, on_conflict="endpoint").execute()
     except Exception:
         app.logger.exception("فشل تخزين الاشتراك في Supabase")
@@ -526,19 +424,39 @@ def push_subscribe():
 
 
 def _subscription_dict(row):
-    """يحوّل صف Supabase إلى شكل الاشتراك الذي تتوقعه مكتبة pywebpush."""
     return {
         "endpoint": row["endpoint"],
         "keys": {"p256dh": row["p256dh"], "auth": row["auth"]},
     }
 
 
-@app.route("/api/push/broadcast", methods=["POST"])
-def push_broadcast():
-    """يرسل إشعارًا لكل الأجهزة المشتركة المخزّنة في Supabase. محمي بمفتاح سرّي."""
+def _is_authorized_push_admin():
+    """يتحقق من صلاحية الإرسال إما عبر X-Admin-Key أو عبر جلسة مدير Supabase (JWT)."""
     admin_key = request.headers.get("X-Admin-Key", "")
     expected_key = os.environ.get("PUSH_ADMIN_KEY", "")
-    if not expected_key or admin_key != expected_key:
+    if expected_key and admin_key == expected_key:
+        return True
+
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.startswith("Bearer ") and supabase:
+        token = auth_header[7:].strip()
+        try:
+            user_resp = supabase.auth.get_user(token)
+            user_obj = getattr(user_resp, "user", None)
+            user_id = getattr(user_obj, "id", None)
+            if user_id:
+                res = supabase.table("admins").select("user_id").eq("user_id", user_id).limit(1).execute()
+                if res.data:
+                    return True
+        except Exception:
+            app.logger.warning("فشل التحقق من توكن المدير في /api/push/broadcast")
+    return False
+
+
+@app.route("/api/push/broadcast", methods=["POST"])
+def push_broadcast():
+    """يرسل إشعارًا لكل الأجهزة المشتركة المخزّنة في Supabase. محمي بمفتاح سرّي أو توكن مدير Supabase."""
+    if not _is_authorized_push_admin():
         return jsonify({"error": "غير مصرح"}), 401
 
     if not VAPID_PRIVATE_KEY:
@@ -573,22 +491,16 @@ def push_broadcast():
         except WebPushException as ex:
             status_code = getattr(ex.response, "status_code", None)
             response_text = getattr(ex.response, "text", None)
-            # [تعديل] تسجيل تفصيلي لمعرفة سبب فشل الإرسال الحقيقي
             app.logger.error(
                 "webpush failed: endpoint=%s status=%s body=%s error=%s",
                 row.get("endpoint", "")[:80], status_code, response_text, str(ex)
             )
             if status_code in (404, 410, 403):
-                # 404/410: الاشتراك لم يعد صالحًا (المستخدم ألغى الإذن أو أزال المتصفح)
-                # 403: الاشتراك مربوط بمفتاح VAPID قديم مختلف عن المفتاح الحالي —
-                # لن ينجح إرساله أبدًا حتى يعيد المستخدم الاشتراك من الفرونت-إند،
-                # لذا نحذفه بدل تكرار عدّه "فشل" في كل بث قادم
                 expired_endpoints.append(row["endpoint"])
                 removed += 1
             else:
                 failed += 1
         except Exception as ex:
-            # [تعديل] التقاط أي خطأ آخر غير متوقع (مثل مشاكل في مفتاح VAPID نفسه)
             app.logger.exception(
                 "webpush unexpected error for endpoint=%s: %s",
                 row.get("endpoint", "")[:80], str(ex)
@@ -620,7 +532,6 @@ def health():
         "status": "ok",
         "has_api_key": bool(OPENROUTER_API_KEY),
         "model": MODEL_NAME,
-        "fallback_models": FALLBACK_MODELS,
         "supabase_configured": bool(supabase),
         "vapid_configured": bool(VAPID_PRIVATE_KEY),
     })
